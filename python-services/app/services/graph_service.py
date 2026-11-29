@@ -57,12 +57,25 @@ def chunk_key(document_id: int, chunk_index: int) -> str:
     return f"{document_id}:{chunk_index}"
 
 
+def lock_document_tx(tx, document_id: int):
+    """Acquire the stable write lock for one document inside a transaction."""
+    tx.run(
+        """
+        MERGE (l:DocumentLock {id: $document_id})
+        SET l.lock_version = coalesce(l.lock_version, 0) + 1
+        RETURN l.id AS id
+        """,
+        document_id=int(document_id),
+    ).consume()
+
+
 def ensure_schema():
     global _schema_ready
     if _schema_ready:
         return
     statements = [
         "CREATE CONSTRAINT document_id IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE",
+        "CREATE CONSTRAINT document_lock_id IF NOT EXISTS FOR (l:DocumentLock) REQUIRE l.id IS UNIQUE",
         "CREATE CONSTRAINT section_key IF NOT EXISTS FOR (s:Section) REQUIRE s.key IS UNIQUE",
         "CREATE CONSTRAINT chunk_key IF NOT EXISTS FOR (c:Chunk) REQUIRE c.key IS UNIQUE",
         "CREATE CONSTRAINT entity_key IF NOT EXISTS FOR (e:Entity) REQUIRE e.key IS UNIQUE",
@@ -138,18 +151,19 @@ def _delete_document_graph_tx(tx, document_id: int):
         "MATCH (d:Document {id: $id}) DETACH DELETE d",
         id=document_id,
     )
-    tx.run(
-        "MATCH (e:Entity) WHERE NOT (e)<-[:MENTIONS]-() DETACH DELETE e"
-    )
 
 
 def delete_document_graph(document_id: int):
     """Atomically remove a document's graph and its document-owned relationships."""
     ensure_schema()
+    document_id = int(document_id)
+
+    def tx(t):
+        lock_document_tx(t, document_id)
+        _delete_document_graph_tx(t, document_id)
+
     with get_driver().session() as session:
-        session.execute_write(
-            _delete_document_graph_tx, int(document_id)
-        )
+        session.execute_write(tx)
 
 
 def build_graph(
@@ -164,6 +178,7 @@ def build_graph(
     rows = _plan_graph_rows(document_id, chunks)
 
     def tx(t):
+        lock_document_tx(t, document_id)
         _delete_document_graph_tx(t, document_id)
         t.run(
             """

@@ -160,7 +160,7 @@ def process_document_job(
 
     if figures:
         try:
-            summary["figures"] = store_figures(document_id, figures, chunks)
+            summary["figures"] = store_figures(document_id, figures, chunks, generation=generation)
         except Exception as e:
             logger.error(f"Storing figures failed for document {document_id}: {e}")
             summary["figure_error"] = str(e)

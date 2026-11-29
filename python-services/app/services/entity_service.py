@@ -11,7 +11,7 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from app.services import llm_service
-from app.services.graph_service import chunk_key, document_exists, ensure_schema, get_driver
+from app.services.graph_service import chunk_key, ensure_schema, get_driver, lock_document_tx
 from app.services.retrieval_service import is_bibliography
 
 logger = logging.getLogger(__name__)
@@ -123,13 +123,11 @@ def _persist_entity_batch(
     ensure_schema()
 
     def write(tx):
-        # This write acquires a lock on the Document node. Re-ingestion/deletion
-        # must wait for this transaction, closing the generation-check/write race.
+        # Acquire the same per-document lock used by graph replacement/deletion.
+        lock_document_tx(tx, document_id)
         current = tx.run(
             """
             MATCH (d:Document {id: $document_id})
-            SET d._entity_write_lock = coalesce(d._entity_write_lock, 0) + 1
-            WITH d
             WHERE d.generation = $generation
             RETURN d.id AS id
             """,
@@ -143,12 +141,13 @@ def _persist_entity_batch(
             tx.run(
                 """
                 UNWIND $rows AS row
-                MATCH (c:Chunk {key: row.chunk_key})
+                MATCH (c:Chunk {key: row.chunk_key, document_id: $document_id})
                 MERGE (e:Entity {key: row.key})
                   ON CREATE SET e.name = row.name, e.type = row.type
                 MERGE (c)-[:MENTIONS]->(e)
                 """,
                 rows=mention_rows,
+                document_id=document_id,
             )
         if relation_rows:
             tx.run(
@@ -173,88 +172,122 @@ def _persist_entity_batch(
 def extract_and_store_entities(
     document_id: int,
     chunks: List[dict],
+    generation: str,
     on_progress: Optional[Callable[[int, int], None]] = None,
     should_stop: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, Any]:
-    """Extract from every chunk, then write everything in two batched queries.
-    One chunk failing never aborts the document.
-
-    should_stop: polled before every chunk; when it returns True the run ends at once and
-    NOTHING is written (used when the document is deleted or re-processed meanwhile)."""
+    """Extract entities with source validation and persist recoverable batches."""
     document_id = int(document_id)
+    batch_size = max(1, int(os.getenv("ENTITY_PERSIST_BATCH_CHUNKS", "5")))
     mention_rows: List[dict] = []
     relation_rows: List[dict] = []
-
+    mention_count = 0
+    relation_count = 0
+    entity_keys = set()
+    failed_chunks = 0
+    skipped_chunks = 0
+    written_batches = 0
     consecutive_failures = 0
+
+    def flush() -> bool:
+        nonlocal mention_rows, relation_rows
+        nonlocal mention_count, relation_count, written_batches
+
+        has_rows = bool(mention_rows or relation_rows)
+
+        if not _persist_entity_batch(
+            document_id,
+            generation,
+            mention_rows,
+            relation_rows,
+        ):
+            return False
+
+        if not has_rows:
+            return True
+
+        mention_count += len(mention_rows)
+        relation_count += len(relation_rows)
+        entity_keys.update(row["key"] for row in mention_rows)
+        written_batches += 1
+
+        mention_rows = []
+        relation_rows = []
+
+        return True
+
+    def stats(**extra):
+        result = {
+            "mentions": mention_count,
+            "relations": relation_count,
+            "entities": len(entity_keys),
+            "failed_chunks": failed_chunks,
+            "skipped_chunks": skipped_chunks,
+            "written_batches": written_batches,
+        }
+        result.update(extra)
+        return result
+
     for idx, chunk in enumerate(chunks):
         if should_stop and should_stop():
-            logger.info(f"Entity extraction for document {document_id} cancelled at chunk {idx}")
-            return {"mentions": 0, "relations": 0, "entities": 0, "cancelled": True}
+            if not flush():
+                return stats(status="stale", stale=True)
+            logger.info(
+                f"Entity extraction for document {document_id} cancelled at chunk {idx}"
+            )
+            return stats(cancelled=True, status="cancelled")
+
         if on_progress and idx % 5 == 0:
             on_progress(idx, len(chunks))
-        if len((chunk.get("text") or "")[:MAX_CHUNK_CHARS]) < MIN_CHUNK_CHARS:
-            continue  # too short to hold entities; no model call, so it can't count as a failure
-        if is_bibliography(chunk.get("headings"), chunk.get("text")):
-            continue  # reference lists: author-name noise, and a slow call that adds nothing
-        try:
-            entities, relations = extract_from_chunk(chunk.get("text", ""))
-            consecutive_failures = 0
-        except llm_service.LLMError as e:
-            consecutive_failures += 1
-            logger.warning(f"Entity extraction: model call failed for chunk {idx}: {e}")
-            if consecutive_failures >= MAX_CONSECUTIVE_LLM_FAILURES:
-                raise llm_service.LLMError(
-                    f"Language model unavailable: entity extraction stopped after "
-                    f"{consecutive_failures} consecutive failures ({e})"
-                ) from e
-            continue
-        except Exception as e:
-            logger.warning(f"Entity extraction failed for chunk {idx}: {e}")
-            continue
-        ck = chunk_key(document_id, idx)
-        for e in entities:
-            mention_rows.append({"chunk_key": ck, **e})
-        for r in relations:
-            relation_rows.append({"chunk_key": ck, "document_id": document_id, **r})
 
-        if (idx + 1) % 20 == 0:
-            logger.info(f"Entity extraction: {idx + 1}/{len(chunks)} chunks")
+        text = (chunk.get("text") or "")[:MAX_CHUNK_CHARS]
+        if len(text) < MIN_CHUNK_CHARS:
+            skipped_chunks += 1
+        elif is_bibliography(chunk.get("headings"), text):
+            skipped_chunks += 1
+        else:
+            try:
+                entities, relations = extract_from_chunk(text)
+                consecutive_failures = 0
+                ck = chunk_key(document_id, idx)
+                mention_rows.extend({"chunk_key": ck, **entity} for entity in entities)
+                relation_rows.extend(
+                    {"chunk_key": ck, "document_id": document_id, **relation}
+                    for relation in relations
+                )
+            except llm_service.LLMError as exc:
+                failed_chunks += 1
+                consecutive_failures += 1
+                logger.warning(
+                    f"Entity extraction: model call failed for chunk {idx}: {exc}"
+                )
+                if consecutive_failures >= MAX_CONSECUTIVE_LLM_FAILURES:
+                    if not flush():
+                        return stats(status="stale", stale=True)
+                    raise llm_service.LLMError(
+                        "Language model unavailable: entity extraction stopped after "
+                        f"{consecutive_failures} consecutive failures ({exc})"
+                    ) from exc
+            except Exception as exc:
+                failed_chunks += 1
+                logger.warning(f"Entity extraction failed for chunk {idx}: {exc}")
 
-    # The document may have been deleted while this (slow) run was going: writing now would
-    # leave entities that nothing can ever clean up. MATCH on missing chunks writes nothing,
-    # but RELATED_TO edges between existing entities would still be created, so check first.
-    if not document_exists(document_id):
-        logger.info(f"Document {document_id} no longer exists; discarding extracted entities")
-        return {"mentions": 0, "relations": 0, "entities": 0, "skipped": "document no longer exists"}
-
-    ensure_schema()
-    with get_driver().session() as session:
-        if mention_rows:
-            session.run(
-                """
-                UNWIND $rows AS row
-                MATCH (c:Chunk {key: row.chunk_key})
-                MERGE (e:Entity {key: row.key})
-                  ON CREATE SET e.name = row.name, e.type = row.type
-                MERGE (c)-[:MENTIONS]->(e)
-                """,
-                rows=mention_rows,
-            )
-        if relation_rows:
-            session.run(
-                """
-                UNWIND $rows AS row
-                MATCH (a:Entity {key: row.source}) MATCH (b:Entity {key: row.target})
-                MERGE (a)-[r:RELATED_TO {type: row.type, document_id: row.document_id}]->(b)
-                SET r.chunk_key = row.chunk_key
-                """,
-                rows=relation_rows,
+        if (idx + 1) % batch_size == 0:
+            if not flush():
+                logger.info(
+                    f"Entity extraction for document {document_id} stopped: generation changed"
+                )
+                return stats(status="stale", stale=True)
+            if on_progress:
+                on_progress(idx + 1, len(chunks))
+            logger.info(
+                f"Entity extraction: {idx + 1}/{len(chunks)} chunks; "
+                f"{written_batches} batches persisted"
             )
 
-    stats = {
-        "mentions": len(mention_rows),
-        "relations": len(relation_rows),
-        "entities": len({m["key"] for m in mention_rows}),
-    }
-    logger.info(f"Entities stored for document {document_id}: {stats}")
-    return stats
+    if not flush():
+        return stats(status="stale", stale=True)
+    if on_progress:
+        on_progress(len(chunks), len(chunks))
+    logger.info(f"Entities stored for document {document_id}: {stats()}")
+    return stats(status="completed")

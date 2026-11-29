@@ -137,20 +137,30 @@ def plan_figures(
 # ------------------------------------------------------------------- Neo4j
 
 def store_figures(
-    document_id: int, figures: List[dict], chunks: List[dict]
-) -> Dict[str, int]:
+    document_id: int, figures: List[dict], chunks: List[dict], generation: str
+) -> Dict[str, Any]:
     """Write Figure nodes and their links. Call AFTER build_graph (needs Chunk nodes).
     build_graph/delete_document_graph already removes old Figure nodes of the document."""
-    from app.services.graph_service import ensure_schema, get_driver
+    from app.services.graph_service import ensure_schema, get_driver, lock_document_tx
 
     document_id = int(document_id)
     plan = plan_figures(document_id, figures, chunks)
-    if not plan["figures"]:
-        return {"figures": 0, "links": 0, "unlinked": 0}
-
     ensure_schema()
 
     def tx(t):
+        lock_document_tx(t, document_id)
+        current = t.run(
+            """
+            MATCH (d:Document {id: $doc_id})
+            WHERE d.generation = $generation
+            RETURN d.id AS id
+            """,
+            doc_id=document_id,
+            generation=generation,
+        ).single()
+        if current is None:
+            return False
+
         t.run(
             """
             UNWIND $rows AS row
@@ -180,7 +190,10 @@ def store_figures(
                 )
 
     with get_driver().session() as session:
-        session.execute_write(tx)
+        stored = session.execute_write(tx)
+
+    if not stored:
+        return {"figures": 0, "links": 0, "unlinked": 0, "stale": True}
 
     linked = {l["figure_key"] for l in plan["links"]}
     stats = {
