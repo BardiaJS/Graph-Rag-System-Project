@@ -203,34 +203,43 @@ def process_document(request: ProcessRequest):
     full_path = resolve_upload_path(request.file_path)
     job_id = job_id_for(doc_id)
 
-    # Idempotent enqueue: a retry or double-click while the document is already queued
-    # or running returns the existing job instead of processing it twice.
-    existing = _fetch_job(job_id)
-    if existing is not None and _status_str(existing) in ACTIVE_STATUSES:
-        return {
-            "status": "queued",
-            "job_id": job_id,
-            "document_id": doc_id,
-            "deduplicated": True,
-        }
-
     try:
-        queue.enqueue(
-            process_document_job,
-            document_id=doc_id,
-            file_path=full_path,
-            user_id=str(request.user_id),
-            session_id=str(request.session_id),
-            job_id=job_id,
-            job_timeout=JOB_TIMEOUT,
-            result_ttl=RESULT_TTL,
-            failure_ttl=FAILURE_TTL,
-            on_success=on_success,
-            on_failure=on_failure,
-            meta={"document_id": doc_id, "stage": "queued"},
-        )
+        # Serialize the check-and-enqueue sequence for this document.
+        with redis_conn.lock(
+            f"graphrag:process:lock:{doc_id}",
+            timeout=30,
+            blocking_timeout=5,
+        ):
+            existing = _fetch_job(job_id)
+            if existing is not None:
+                existing_status = _status_str(existing)
+
+                if existing_status in {"failed", "finished", "stopped", "canceled"}:
+                    existing.delete(remove_from_queue=True)
+                else:
+                    return {
+                        "status": "queued",
+                        "job_id": job_id,
+                        "document_id": doc_id,
+                        "deduplicated": True,
+                    }
+
+            queue.enqueue(
+                process_document_job,
+                document_id=doc_id,
+                file_path=full_path,
+                user_id=str(request.user_id),
+                session_id=str(request.session_id),
+                job_id=job_id,
+                job_timeout=JOB_TIMEOUT,
+                result_ttl=RESULT_TTL,
+                failure_ttl=FAILURE_TTL,
+                on_success=on_success,
+                on_failure=on_failure,
+                meta={"document_id": doc_id, "stage": "queued"},
+            )
     except Exception as e:
-        logger.exception("Could not enqueue job (is Redis up?)")
+        logger.exception("Could not acquire enqueue lock or enqueue job")
         raise HTTPException(status_code=503, detail=f"Queue unavailable: {e}")
 
     logger.info(f"Enqueued {job_id} for {full_path}")

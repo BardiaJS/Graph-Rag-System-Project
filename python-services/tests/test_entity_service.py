@@ -118,6 +118,9 @@ def test_persist_batch_rejects_stale_generation(monkeypatch):
     from app.services import entity_service
 
     class Result:
+        def consume(self):
+            return self
+
         def single(self):
             return None
 
@@ -157,13 +160,16 @@ def test_persist_batch_rejects_stale_generation(monkeypatch):
     )
 
     assert result is False
-    assert len(tx.calls) == 1
+    assert len(tx.calls) == 2
 
 
 def test_persist_batch_scopes_chunks_and_preserves_relation_provenance(monkeypatch):
     from app.services import entity_service
 
     class Result:
+        def consume(self):
+            return self
+
         def single(self):
             return {"id": 7}
 
@@ -209,13 +215,13 @@ def test_persist_batch_scopes_chunks_and_preserves_relation_provenance(monkeypat
     )
 
     assert result is True
-    assert len(tx.calls) == 3
+    assert len(tx.calls) == 4
 
-    mention_query, mention_params = tx.calls[1]
+    mention_query, mention_params = tx.calls[2]
     assert "document_id: $document_id" in mention_query
     assert mention_params["document_id"] == 7
 
-    relation_query, relation_params = tx.calls[2]
+    relation_query, relation_params = tx.calls[3]
     assert "chunk_key: row.chunk_key" in relation_query
     assert relation_params["rows"] == relations
 

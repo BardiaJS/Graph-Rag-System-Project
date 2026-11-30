@@ -189,6 +189,8 @@ def store_figures(
                     rows=rows,
                 )
 
+        return True
+
     with get_driver().session() as session:
         stored = session.execute_write(tx)
 
