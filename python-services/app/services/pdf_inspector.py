@@ -12,6 +12,7 @@ So OCR is switched on only when the document actually lacks text.
 pypdfium2 is already installed as a Docling dependency.
 """
 import logging
+import math
 import os
 from typing import Any, Dict, List
 
@@ -65,16 +66,18 @@ def inspect_pdf(path: str) -> Dict[str, Any]:
         pdf = pdfium.PdfDocument(path)
         try:
             n = len(pdf)
-            step = max(1, n // MAX_SAMPLED_PAGES)
+            step = max(1, math.ceil(n / MAX_SAMPLED_PAGES))
             counts: List[int] = []
             for i in range(0, n, step):
                 page = pdf[i]
-                textpage = page.get_textpage()
                 try:
-                    text = textpage.get_text_range() or ""
-                    counts.append(len("".join(text.split())))  # visible chars only
+                    textpage = page.get_textpage()
+                    try:
+                        text = textpage.get_text_range() or ""
+                        counts.append(len("".join(text.split())))  # visible chars only
+                    finally:
+                        textpage.close()
                 finally:
-                    textpage.close()
                     page.close()
         finally:
             pdf.close()

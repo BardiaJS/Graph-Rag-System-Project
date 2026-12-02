@@ -118,3 +118,79 @@ def test_process_returns_503_when_lock_fails(monkeypatch):
 
     assert exc.value.status_code == 503
     assert enqueued == []
+
+
+def test_process_returns_503_when_enqueue_fails(monkeypatch):
+    setup_endpoint(monkeypatch)
+
+    def failing_enqueue(*args, **kwargs):
+        raise RuntimeError("Redis enqueue failed")
+
+    monkeypatch.setattr(main.queue, "enqueue", failing_enqueue)
+
+    with pytest.raises(HTTPException) as exc:
+        main.process_document(make_request())
+
+    assert exc.value.status_code == 503
+
+
+@pytest.mark.parametrize(
+    "document_ids, expected_detail",
+    [
+        ([], "document_ids required"),
+        (["abc"], "document_ids must be integers"),
+    ],
+)
+def test_process_rejects_invalid_document_ids(document_ids, expected_detail):
+    request = main.ProcessRequest(
+        user_id=1,
+        session_id=1,
+        file_path="document.pdf",
+        document_ids=document_ids,
+    )
+
+    with pytest.raises(HTTPException) as exc:
+        main.process_document(request)
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == expected_detail
+
+
+def test_process_rejects_invalid_file_path(monkeypatch):
+    def invalid_path(path):
+        raise HTTPException(status_code=400, detail="Invalid file path")
+
+    monkeypatch.setattr(main, "resolve_upload_path", invalid_path)
+
+    with pytest.raises(HTTPException) as exc:
+        main.process_document(make_request())
+
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Invalid file path"
+
+
+def test_process_releases_lock_when_enqueue_fails(monkeypatch):
+    lock_state = {"entered": False, "released": False}
+
+    @contextmanager
+    def tracking_lock(*args, **kwargs):
+        lock_state["entered"] = True
+        try:
+            yield
+        finally:
+            lock_state["released"] = True
+
+    setup_endpoint(monkeypatch)
+    monkeypatch.setattr(main.redis_conn, "lock", tracking_lock)
+
+    def failing_enqueue(*args, **kwargs):
+        raise RuntimeError("Redis enqueue failed")
+
+    monkeypatch.setattr(main.queue, "enqueue", failing_enqueue)
+
+    with pytest.raises(HTTPException) as exc:
+        main.process_document(make_request())
+
+    assert exc.value.status_code == 503
+    assert lock_state["entered"] is True
+    assert lock_state["released"] is True
