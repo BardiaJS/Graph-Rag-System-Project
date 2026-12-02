@@ -194,3 +194,49 @@ def test_process_releases_lock_when_enqueue_fails(monkeypatch):
     assert exc.value.status_code == 503
     assert lock_state["entered"] is True
     assert lock_state["released"] is True
+
+
+def test_process_prevents_concurrent_duplicate_enqueues(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    lock = threading.Lock()
+    state = {"job": None}
+    enqueued = []
+
+    @contextmanager
+    def serialized_lock(*args, **kwargs):
+        with lock:
+            yield
+
+    monkeypatch.setattr(main.redis_conn, "lock", serialized_lock)
+    monkeypatch.setattr(
+        main,
+        "resolve_upload_path",
+        lambda path: "/fake/document.pdf",
+    )
+    monkeypatch.setattr(
+        main,
+        "_fetch_job",
+        lambda job_id: state["job"],
+    )
+
+    def fake_enqueue(*args, **kwargs):
+        enqueued.append(kwargs)
+        state["job"] = FakeJob("queued")
+
+    monkeypatch.setattr(main.queue, "enqueue", fake_enqueue)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [
+            executor.submit(main.process_document, make_request())
+            for _ in range(2)
+        ]
+        results = [future.result() for future in futures]
+
+    assert len(enqueued) == 1
+    assert sorted(result.get("deduplicated", False) for result in results) == [
+        False,
+        True,
+    ]
+    assert all(result["job_id"] == "doc-7" for result in results)
