@@ -268,9 +268,6 @@ def extract_and_store_entities(
                         "Language model unavailable: entity extraction stopped after "
                         f"{consecutive_failures} consecutive failures ({exc})"
                     ) from exc
-            except Exception as exc:
-                failed_chunks += 1
-                logger.warning(f"Entity extraction failed for chunk {idx}: {exc}")
 
         if (idx + 1) % batch_size == 0:
             if not flush():
@@ -284,6 +281,14 @@ def extract_and_store_entities(
                 f"Entity extraction: {idx + 1}/{len(chunks)} chunks; "
                 f"{written_batches} batches persisted"
             )
+
+    if should_stop and should_stop():
+        if not flush():
+            return stats(status="stale", stale=True)
+        logger.info(
+            f"Entity extraction for document {document_id} cancelled after final chunk"
+        )
+        return stats(cancelled=True, status="cancelled")
 
     if not flush():
         return stats(status="stale", stale=True)

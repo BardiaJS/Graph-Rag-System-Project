@@ -23,6 +23,7 @@ import requests
 from rq import get_current_job
 
 from app.task_queue import (
+    ENTITY_CANCEL_TTL,
     ENTITY_JOB_TIMEOUT,
     FAILURE_TTL,
     RESULT_TTL,
@@ -189,7 +190,7 @@ def _cancel_entity_work(document_id: int) -> None:
         raw = redis_conn.get(entity_job_key(document_id))
         if raw:
             job_id = raw.decode() if isinstance(raw, bytes) else str(raw)
-            redis_conn.set(entity_cancel_key(document_id, job_id), "1", ex=3600)
+            redis_conn.set(entity_cancel_key(document_id, job_id), "1", ex=ENTITY_CANCEL_TTL)
     except Exception as e:
         logger.warning(f"Could not cancel entity work for document {document_id}: {e}")
 

@@ -165,7 +165,7 @@ def _stop_entity_work(document_id: int) -> None:
         return
 
     job_id = raw.decode() if isinstance(raw, bytes) else str(raw)
-    redis_conn.set(entity_cancel_key(document_id, job_id), "1", ex=3600)
+    redis_conn.set(entity_cancel_key(document_id, job_id), "1", ex=ENTITY_CANCEL_TTL)
 
     job = _fetch_job(job_id)
     if job is not None and _status_str(job) in ACTIVE_STATUSES - {"started"}:

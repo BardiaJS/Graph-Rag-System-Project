@@ -1,10 +1,8 @@
 import pytest
-from pathlib import Path
 
 from app import jobs
 from app import document_processor
 from app.services import (
-    debug_service,
     document_service,
     embedding_service,
     figure_service,
@@ -125,7 +123,6 @@ def test_process_document_job_success(monkeypatch, tmp_path):
 
 
 def test_process_document_job_stops_when_qdrant_purge_fails(monkeypatch, tmp_path):
-    from app.services import document_service, embedding_service, figure_service, graph_service
 
     calls = []
 
@@ -167,7 +164,6 @@ def test_process_document_job_stops_when_qdrant_purge_fails(monkeypatch, tmp_pat
 
 
 def test_process_document_job_stops_when_chunk_upload_fails(monkeypatch, tmp_path):
-    from app.services import document_service, embedding_service, figure_service, graph_service
 
     calls = []
 
@@ -209,7 +205,6 @@ def test_process_document_job_stops_when_chunk_upload_fails(monkeypatch, tmp_pat
 
 
 def test_process_document_job_stops_when_graph_build_fails(monkeypatch, tmp_path):
-    from app.services import document_service, embedding_service, figure_service, graph_service
 
     calls = []
 
@@ -254,7 +249,6 @@ def test_process_document_job_stops_when_graph_build_fails(monkeypatch, tmp_path
 
 
 def test_process_document_job_continues_when_figure_extraction_fails(monkeypatch, tmp_path):
-    from app.services import document_service, embedding_service, figure_service, graph_service
 
     calls = []
 
@@ -297,7 +291,6 @@ def test_process_document_job_continues_when_figure_extraction_fails(monkeypatch
 
 
 def test_process_document_job_continues_when_entity_enqueue_fails(monkeypatch, tmp_path):
-    from app.services import document_service, embedding_service, figure_service, graph_service
 
     class FakeProcessor:
         def __init__(self, file_path):
@@ -337,73 +330,6 @@ def test_process_document_job_continues_when_entity_enqueue_fails(monkeypatch, t
     assert result["entity_error"] == "Could not queue entity extraction: Entity queue unavailable"
     assert result["figures"] == {"figures": 0, "links": 0, "unlinked": 0}
     assert result["qdrant_points"] == 1
-
-
-def test_process_document_job_cleans_up_when_no_chunks(monkeypatch, tmp_path):
-    calls = []
-
-    class FakeProcessor:
-        def __init__(self, file_path):
-            pass
-
-        def ocr_plan(self):
-            return {"use_ocr": False, "kind": "digital", "pages_total": 1}
-
-        def docling_service(self):
-            return "# Empty document"
-
-        def chunking_service(self):
-            return []
-
-        def figures_service(self, output_dir):
-            return []
-
-    monkeypatch.setattr(document_processor, "DocumentProcessor", FakeProcessor)
-    monkeypatch.setattr(document_service, "markdown_path", lambda _: tmp_path / "empty.md")
-    monkeypatch.setattr(document_service, "purge_qdrant", lambda _: calls.append("purge_qdrant"))
-    monkeypatch.setattr(figure_service, "figure_dir", lambda _: tmp_path / "figures")
-    monkeypatch.setattr(
-        figure_service,
-        "purge_figure_files",
-        lambda _: calls.append("purge_figures"),
-    )
-    monkeypatch.setattr(
-        graph_service,
-        "delete_document_graph",
-        lambda _: calls.append("delete_graph"),
-    )
-    monkeypatch.setattr(
-        embedding_service,
-        "upload_chunks",
-        lambda *args, **kwargs: calls.append("upload_chunks"),
-    )
-    monkeypatch.setattr(
-        graph_service,
-        "build_graph",
-        lambda **kwargs: calls.append("build_graph"),
-    )
-    monkeypatch.setattr(
-        jobs,
-        "enqueue_entities",
-        lambda *args, **kwargs: calls.append("enqueue_entities"),
-    )
-    monkeypatch.setattr(jobs, "_cancel_entity_work", lambda _: None)
-    monkeypatch.setattr(jobs, "_stage", lambda *args, **kwargs: None)
-    monkeypatch.setattr(jobs, "_debug", lambda *args, **kwargs: None)
-    monkeypatch.setattr(jobs, "ENABLE_ENTITY_EXTRACTION", True)
-
-    result = jobs.process_document_job(7, "/fake.pdf", "1")
-
-    assert result["chunks"] == 0
-    assert result["warning"] == "No text chunks extracted"
-    assert "qdrant_points" not in result
-    assert calls.count("purge_figures") == 2
-    assert calls == [
-        "purge_figures",
-        "purge_qdrant",
-        "delete_graph",
-        "purge_figures",
-    ]
 
 
 def test_process_document_job_cleans_up_when_no_chunks(monkeypatch, tmp_path):

@@ -32,6 +32,7 @@ queue = Queue(QUEUE_NAME, connection=redis_conn, default_timeout=JOB_TIMEOUT)
 # enrich it later, and a long entity run never blocks other uploads.
 ENTITIES_QUEUE_NAME = os.getenv("RQ_ENTITIES_QUEUE", "graph_rag_entities")
 ENTITY_JOB_TIMEOUT = int(os.getenv("ENTITY_JOB_TIMEOUT", 6 * 3600))
+ENTITY_CANCEL_TTL = ENTITY_JOB_TIMEOUT + 3600
 entities_queue = Queue(ENTITIES_QUEUE_NAME, connection=redis_conn, default_timeout=ENTITY_JOB_TIMEOUT)
 
 
