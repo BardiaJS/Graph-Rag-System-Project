@@ -460,7 +460,7 @@ def document_detail(document_id: int, user_id: Optional[str] = None):
     # failed half-way): re-run /process for that document to repair it.
     doc["consistent"] = None if points is None else points == doc["chunks"]
 
-    job = _fetch_job(job_id_for(document_id))
+    job = _fetch_job(current_document_job_id(document_id))
     doc["job"] = (
         {"status": _status_str(job), "stage": job.meta.get("stage")} if job else None
     )
@@ -483,7 +483,7 @@ def requeue_entities(document_id: int, user_id: Optional[str] = None):
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    main_job = _fetch_job(job_id_for(document_id))
+    main_job = _fetch_job(current_document_job_id(document_id))
     if main_job is not None and _status_str(main_job) in ACTIVE_STATUSES:
         raise HTTPException(status_code=409, detail="Document is still being ingested")
 
@@ -516,7 +516,7 @@ def document_delete(document_id: int, user_id: Optional[str] = None):
             blocking_timeout=5,
         ):
             # Re-fetch under both locks to avoid acting on stale job state.
-            job = _fetch_job(job_id_for(document_id))
+            job = _fetch_job(current_document_job_id(document_id))
 
             if job is not None:
                 status = _status_str(job)
@@ -545,6 +545,12 @@ def document_delete(document_id: int, user_id: Optional[str] = None):
                         status_code=409,
                         detail=f"Cannot safely delete document with job status: {status}",
                     )
+
+            # Invalidate the current ingestion generation before deleting document data.
+            redis_conn.delete(
+                document_job_key(document_id),
+                document_job_token_key(document_id),
+            )
 
             # Entity extraction is asked to stop before document data is removed.
             _stop_entity_work(document_id)

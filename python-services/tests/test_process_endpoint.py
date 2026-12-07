@@ -65,14 +65,16 @@ def setup_endpoint(monkeypatch, existing_job=None, lock_error=None):
         "resolve_upload_path",
         lambda path: "/fake/document.pdf",
     )
-    monkeypatch.setattr(
-        main,
-        "_fetch_job",
-        lambda job_id: existing_job,
-    )
+    jobs = {}
+
+    def fake_fetch_job(job_id):
+        return jobs.get(job_id, existing_job)
+
+    monkeypatch.setattr(main, "_fetch_job", fake_fetch_job)
 
     def fake_enqueue(*args, **kwargs):
         enqueued.append((args, kwargs))
+        jobs[kwargs["job_id"]] = FakeJob("queued")
 
     monkeypatch.setattr(main.queue, "enqueue", fake_enqueue)
 
@@ -117,18 +119,25 @@ def test_process_deletes_terminal_job_before_reenqueue(monkeypatch, status):
     result = main.process_document(make_request())
 
     assert result["status"] == "queued"
-    assert result["job_id"] == "doc-7"
+    assert result["job_id"].startswith("doc-7-")
     assert existing.deleted is True
     assert len(enqueued) == 1
-    assert enqueued[0][1]["job_id"] == "doc-7"
+    assert enqueued[0][1]["job_id"] == result["job_id"]
 
 
-def test_process_enqueues_when_no_existing_job(monkeypatch):
+def test_process_enqueues_when_no_existing_job(monkeypatch, mock_document_job_registry):
     enqueued = setup_endpoint(monkeypatch)
 
     result = main.process_document(make_request())
 
     assert result["status"] == "queued"
+    assert result["job_id"].startswith("doc-7-")
+    token = enqueued[0][1]["run_token"]
+    assert token
+    assert enqueued[0][1]["meta"]["run_token"] == token
+    assert enqueued[0][1]["document_id"] == 7
+    assert mock_document_job_registry[main.document_job_key(7)] == result["job_id"]
+    assert mock_document_job_registry[main.document_job_token_key(7)] == token
     assert len(enqueued) == 1
 
 
@@ -145,7 +154,7 @@ def test_process_returns_503_when_lock_fails(monkeypatch):
     assert enqueued == []
 
 
-def test_process_returns_503_when_enqueue_fails(monkeypatch):
+def test_process_returns_503_when_enqueue_fails(monkeypatch, mock_document_job_registry):
     setup_endpoint(monkeypatch)
 
     def failing_enqueue(*args, **kwargs):
@@ -157,6 +166,8 @@ def test_process_returns_503_when_enqueue_fails(monkeypatch):
         main.process_document(make_request())
 
     assert exc.value.status_code == 503
+    assert main.document_job_key(7) not in mock_document_job_registry
+    assert main.document_job_token_key(7) not in mock_document_job_registry
 
 
 @pytest.mark.parametrize(
@@ -221,7 +232,7 @@ def test_process_releases_lock_when_enqueue_fails(monkeypatch):
     assert lock_state["released"] is True
 
 
-def test_process_prevents_concurrent_duplicate_enqueues(monkeypatch):
+def test_process_prevents_concurrent_duplicate_enqueues(monkeypatch, mock_document_job_registry):
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
@@ -264,4 +275,8 @@ def test_process_prevents_concurrent_duplicate_enqueues(monkeypatch):
         False,
         True,
     ]
-    assert all(result["job_id"] == "doc-7" for result in results)
+    assert results[0]["job_id"] == results[1]["job_id"]
+    assert results[0]["job_id"].startswith("doc-7-")
+    assert mock_document_job_registry[main.document_job_key(7)] == results[0]["job_id"]
+    assert mock_document_job_registry[main.document_job_token_key(7)] == enqueued[0]["run_token"]
+    assert enqueued[0]["meta"]["run_token"] == enqueued[0]["run_token"]
