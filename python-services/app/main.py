@@ -1,3 +1,4 @@
+import uuid
 import os
 
 # 1) Load .env BEFORE importing any app module: services read os.getenv(...) at import
@@ -31,12 +32,17 @@ from app.services.verify_service import verify_answer
 from app.services.document_service import count_qdrant_points, delete_document, qdrant_owner
 from app.services.graph_service import get_document, get_figures, list_documents
 from app.task_queue import (
+    DOCUMENT_OPERATION_LOCK_TTL,
     FAILURE_TTL,
     JOB_TIMEOUT,
     RESULT_TTL,
     entities_queue,
     entity_cancel_key,
     entity_job_key,
+    document_operation_lock_key,
+    document_job_key,
+    document_job_token_key,
+    process_lock_key,
     queue,
     redis_conn,
 )
@@ -123,6 +129,15 @@ def job_id_for(document_id: int) -> str:
     return f"doc-{document_id}"
 
 
+
+def current_document_job_id(document_id: int) -> str:
+    """Return the latest ingestion job ID, falling back to the legacy ID."""
+    raw = redis_conn.get(document_job_key(document_id))
+    if not raw:
+        return job_id_for(document_id)
+    return raw.decode() if isinstance(raw, bytes) else str(raw)
+
+
 def _status_str(job: Job) -> str:
     s = job.get_status()
     return str(getattr(s, "value", s))
@@ -201,21 +216,31 @@ def process_document(request: ProcessRequest):
         )
 
     full_path = resolve_upload_path(request.file_path)
-    job_id = job_id_for(doc_id)
+    run_token = None
+    job_id = None
 
     try:
-        # Serialize the check-and-enqueue sequence for this document.
         with redis_conn.lock(
-            f"graphrag:process:lock:{doc_id}",
+            process_lock_key(doc_id),
             timeout=30,
             blocking_timeout=5,
         ):
+            pointer_key = document_job_key(doc_id)
+            token_key = document_job_token_key(doc_id)
+            raw_job_id = redis_conn.get(pointer_key)
+            job_id = (
+                raw_job_id.decode() if isinstance(raw_job_id, bytes)
+                else str(raw_job_id) if raw_job_id
+                else job_id_for(doc_id)
+            )
+
             existing = _fetch_job(job_id)
             if existing is not None:
                 existing_status = _status_str(existing)
 
                 if existing_status in {"failed", "finished", "stopped", "canceled"}:
                     existing.delete(remove_from_queue=True)
+                    redis_conn.delete(pointer_key, token_key)
                 else:
                     return {
                         "status": "queued",
@@ -223,6 +248,16 @@ def process_document(request: ProcessRequest):
                         "document_id": doc_id,
                         "deduplicated": True,
                     }
+            elif raw_job_id:
+                # The registry points to a job that no longer exists.
+                redis_conn.delete(pointer_key, token_key)
+
+            run_token = uuid.uuid4().hex
+            job_id = f"doc-{doc_id}-{run_token}"
+
+            # Register ownership before enqueue so a fast worker can validate it.
+            redis_conn.set(pointer_key, job_id)
+            redis_conn.set(token_key, run_token)
 
             queue.enqueue(
                 process_document_job,
@@ -230,15 +265,33 @@ def process_document(request: ProcessRequest):
                 file_path=full_path,
                 user_id=str(request.user_id),
                 session_id=str(request.session_id),
+                run_token=run_token,
                 job_id=job_id,
                 job_timeout=JOB_TIMEOUT,
                 result_ttl=RESULT_TTL,
                 failure_ttl=FAILURE_TTL,
                 on_success=on_success,
                 on_failure=on_failure,
-                meta={"document_id": doc_id, "stage": "queued"},
+                meta={
+                    "document_id": doc_id,
+                    "stage": "queued",
+                    "run_token": run_token,
+                },
             )
     except Exception as e:
+        if run_token is not None:
+            try:
+                current_token = redis_conn.get(document_job_token_key(doc_id))
+                if isinstance(current_token, bytes):
+                    current_token = current_token.decode()
+                if current_token == run_token:
+                    redis_conn.delete(
+                        document_job_key(doc_id),
+                        document_job_token_key(doc_id),
+                    )
+            except Exception:
+                logger.exception("Could not clean up failed ingestion job registry")
+
         logger.exception("Could not acquire enqueue lock or enqueue job")
         raise HTTPException(status_code=503, detail=f"Queue unavailable: {e}")
 
@@ -448,36 +501,62 @@ def requeue_entities(document_id: int, user_id: Optional[str] = None):
 
 @app.delete("/documents/{document_id}", dependencies=[Depends(require_api_key)])
 def document_delete(document_id: int, user_id: Optional[str] = None):
-    """Remove a document from Qdrant, Neo4j and disk. Idempotent: deleting something
-    that is already gone succeeds."""
+    """Remove a document while serializing against enqueue and ingestion."""
     _check_owner(document_id, user_id)
 
-    # Never delete underneath a running ingestion: it would recreate the data a moment
-    # later. A job that is still waiting in the queue is simply cancelled.
-    job = _fetch_job(job_id_for(document_id))
-    if job is not None:
-        if _status_str(job) == "started":
-            raise HTTPException(
-                status_code=409,
-                detail="Document is being processed; try again when the job finishes",
-            )
-        try:
-            job.delete(remove_from_queue=True)
-        except Exception as e:
-            logger.warning(f"Could not remove job record for document {document_id}: {e}")
+    # Lock ordering is important: enqueue lock first, operation lock second.
+    with redis_conn.lock(
+        process_lock_key(document_id),
+        timeout=30,
+        blocking_timeout=5,
+    ):
+        with redis_conn.lock(
+            document_operation_lock_key(document_id),
+            timeout=DOCUMENT_OPERATION_LOCK_TTL,
+            blocking_timeout=5,
+        ):
+            # Re-fetch under both locks to avoid acting on stale job state.
+            job = _fetch_job(job_id_for(document_id))
 
-    # Entity extraction is not a reason to refuse: it is told to stop and discards its output.
-    _stop_entity_work(document_id)
+            if job is not None:
+                status = _status_str(job)
 
-    result = delete_document(document_id)
-    if not result["complete"]:
-        # Surface partial failure loudly (a 2xx would be read as success). The call is
-        # idempotent, so the caller can just retry it.
-        raise HTTPException(
-            status_code=500,
-            detail={"status": "partial", **result},
-        )
-    return {"status": "success", **result}
+                if status == "started":
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Document is being processed; try again when the job finishes",
+                    )
+
+                if status in {"queued", "deferred", "scheduled"}:
+                    try:
+                        job.cancel()
+                    except Exception as e:
+                        logger.exception(
+                            f"Could not cancel queued job for document {document_id}"
+                        )
+                        raise HTTPException(
+                            status_code=503,
+                            detail=f"Could not cancel document job: {e}",
+                        )
+                elif status in {"finished", "failed", "stopped", "canceled"}:
+                    job.delete(remove_from_queue=True)
+                else:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"Cannot safely delete document with job status: {status}",
+                    )
+
+            # Entity extraction is asked to stop before document data is removed.
+            _stop_entity_work(document_id)
+
+            result = delete_document(document_id)
+            if not result["complete"]:
+                raise HTTPException(
+                    status_code=500,
+                    detail={"status": "partial", **result},
+                )
+
+            return {"status": "success", **result}
 
 
 # ============================================================

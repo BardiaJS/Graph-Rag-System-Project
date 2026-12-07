@@ -6,6 +6,31 @@ from fastapi import HTTPException
 from app import main
 
 
+@pytest.fixture(autouse=True)
+def mock_document_job_registry(monkeypatch):
+    state = {}
+
+    def fake_get(key):
+        return state.get(key)
+
+    def fake_set(key, value, **kwargs):
+        state[key] = str(value)
+        return True
+
+    def fake_delete(*keys):
+        deleted = 0
+        for key in keys:
+            if key in state:
+                del state[key]
+                deleted += 1
+        return deleted
+
+    monkeypatch.setattr(main.redis_conn, "get", fake_get)
+    monkeypatch.setattr(main.redis_conn, "set", fake_set)
+    monkeypatch.setattr(main.redis_conn, "delete", fake_delete)
+    return state
+
+
 class FakeJob:
     def __init__(self, status):
         self.status = status

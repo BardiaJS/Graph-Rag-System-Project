@@ -10,6 +10,36 @@ from app.services import (
 )
 
 
+@pytest.fixture(autouse=True)
+def mock_document_operation_lock(monkeypatch):
+    class FakeLock:
+        def __init__(self):
+            self.acquired = False
+
+        def acquire(self):
+            self.acquired = True
+            return True
+
+        def release(self):
+            assert self.acquired
+            self.acquired = False
+
+    def fake_lock(name, **kwargs):
+        assert name.startswith("graphrag:document:operation:")
+        assert kwargs["timeout"] == jobs.DOCUMENT_OPERATION_LOCK_TTL
+        assert kwargs["blocking_timeout"] == 5
+        return FakeLock()
+
+    monkeypatch.setattr(jobs.redis_conn, "lock", fake_lock)
+    monkeypatch.setattr(
+        jobs.redis_conn,
+        "get",
+        lambda key: b"test-token"
+        if key == jobs.document_job_token_key(7)
+        else None,
+    )
+
+
 def test_process_document_job_success(monkeypatch, tmp_path):
     calls = []
 
@@ -103,6 +133,7 @@ def test_process_document_job_success(monkeypatch, tmp_path):
         document_id=7,
         file_path="/fake/document.pdf",
         user_id="1",
+        run_token="test-token",
         session_id="1",
     )
 
@@ -158,7 +189,7 @@ def test_process_document_job_stops_when_qdrant_purge_fails(monkeypatch, tmp_pat
     monkeypatch.setattr(jobs, "_debug", lambda *args, **kwargs: None)
 
     with pytest.raises(RuntimeError, match="Qdrant unavailable"):
-        jobs.process_document_job(7, "/fake.pdf", "1")
+        jobs.process_document_job(7, "/fake.pdf", "1", "test-token")
 
     assert calls == ["purge_qdrant"]
 
@@ -199,7 +230,7 @@ def test_process_document_job_stops_when_chunk_upload_fails(monkeypatch, tmp_pat
     monkeypatch.setattr(jobs, "_debug", lambda *args, **kwargs: None)
 
     with pytest.raises(RuntimeError, match="Embedding service unavailable"):
-        jobs.process_document_job(7, "/fake.pdf", "1")
+        jobs.process_document_job(7, "/fake.pdf", "1", "test-token")
 
     assert calls == ["purge", "upload"]
 
@@ -243,7 +274,7 @@ def test_process_document_job_stops_when_graph_build_fails(monkeypatch, tmp_path
     monkeypatch.setattr(jobs, "ENABLE_ENTITY_EXTRACTION", True)
 
     with pytest.raises(RuntimeError, match="Neo4j unavailable"):
-        jobs.process_document_job(7, "/fake.pdf", "1")
+        jobs.process_document_job(7, "/fake.pdf", "1", "test-token")
 
     assert calls == ["purge", "graph"]
 
@@ -281,7 +312,7 @@ def test_process_document_job_continues_when_figure_extraction_fails(monkeypatch
     monkeypatch.setattr(jobs, "_debug", lambda *args, **kwargs: None)
     monkeypatch.setattr(jobs, "ENABLE_ENTITY_EXTRACTION", True)
 
-    result = jobs.process_document_job(7, "/fake.pdf", "1")
+    result = jobs.process_document_job(7, "/fake.pdf", "1", "test-token")
 
     assert result["figure_error"] == "Figure extraction failed"
     assert result["figures"] == {"figures": 0, "links": 0, "unlinked": 0}
@@ -325,7 +356,7 @@ def test_process_document_job_continues_when_entity_enqueue_fails(monkeypatch, t
     monkeypatch.setattr(jobs, "_debug", lambda *args, **kwargs: None)
     monkeypatch.setattr(jobs, "ENABLE_ENTITY_EXTRACTION", True)
 
-    result = jobs.process_document_job(7, "/fake.pdf", "1")
+    result = jobs.process_document_job(7, "/fake.pdf", "1", "test-token")
 
     assert result["entity_error"] == "Could not queue entity extraction: Entity queue unavailable"
     assert result["figures"] == {"figures": 0, "links": 0, "unlinked": 0}
@@ -385,7 +416,7 @@ def test_process_document_job_cleans_up_when_no_chunks(monkeypatch, tmp_path):
     monkeypatch.setattr(jobs, "_debug", lambda *args, **kwargs: None)
     monkeypatch.setattr(jobs, "ENABLE_ENTITY_EXTRACTION", True)
 
-    result = jobs.process_document_job(7, "/fake.pdf", "1")
+    result = jobs.process_document_job(7, "/fake.pdf", "1", "test-token")
 
     assert result["chunks"] == 0
     assert result["warning"] == "No text chunks extracted"
@@ -397,3 +428,212 @@ def test_process_document_job_cleans_up_when_no_chunks(monkeypatch, tmp_path):
         "delete_graph",
         "purge_figures",
     ]
+
+
+def test_process_document_job_releases_lock_on_success(monkeypatch):
+    events = []
+    result = {"status": "done"}
+
+    class FakeLock:
+        def acquire(self):
+            events.append("acquire")
+            return True
+
+        def release(self):
+            events.append("release")
+
+    monkeypatch.setattr(
+        jobs.redis_conn, "lock",
+        lambda *args, **kwargs: FakeLock(),
+    )
+    monkeypatch.setattr(
+        jobs, "_process_document_job",
+        lambda **kwargs: result,
+    )
+
+    actual = jobs.process_document_job(7, "file.pdf", "user-1", "test-token")
+
+    assert actual == result
+    assert events == ["acquire", "release"]
+
+
+def test_process_document_job_releases_lock_on_exception(monkeypatch):
+    events = []
+
+    class FakeLock:
+        def acquire(self):
+            events.append("acquire")
+            return True
+
+        def release(self):
+            events.append("release")
+
+    def fail(**kwargs):
+        raise ValueError("processing failed")
+
+    monkeypatch.setattr(
+        jobs.redis_conn, "lock",
+        lambda *args, **kwargs: FakeLock(),
+    )
+    monkeypatch.setattr(jobs, "_process_document_job", fail)
+
+    with pytest.raises(ValueError, match="processing failed"):
+        jobs.process_document_job(7, "file.pdf", "user-1", "test-token")
+
+    assert events == ["acquire", "release"]
+
+
+def test_process_document_job_stops_if_lock_not_acquired(monkeypatch):
+    class FakeLock:
+        def acquire(self):
+            return False
+
+        def release(self):
+            pytest.fail("Lock must not be released when acquisition fails")
+
+    def should_not_run(**kwargs):
+        pytest.fail("Processing must not start without the lock")
+
+    monkeypatch.setattr(
+        jobs.redis_conn, "lock",
+        lambda *args, **kwargs: FakeLock(),
+    )
+    monkeypatch.setattr(jobs, "_process_document_job", should_not_run)
+
+    with pytest.raises(RuntimeError, match="Could not acquire operation lock"):
+        jobs.process_document_job(7, "file.pdf", "user-1", "test-token")
+
+
+@pytest.mark.parametrize("current_token", [None, b"old-token"])
+def test_process_document_job_skips_superseded_token(monkeypatch, current_token):
+    events = []
+
+    class FakeLock:
+        def acquire(self):
+            events.append("acquire")
+            return True
+
+        def release(self):
+            events.append("release")
+
+    monkeypatch.setattr(
+        jobs.redis_conn, "lock",
+        lambda *args, **kwargs: FakeLock(),
+    )
+    monkeypatch.setattr(
+        jobs.redis_conn, "get",
+        lambda key: current_token,
+    )
+
+    def should_not_run(**kwargs):
+        pytest.fail("Superseded jobs must not start processing")
+
+    monkeypatch.setattr(jobs, "_process_document_job", should_not_run)
+
+    result = jobs.process_document_job(7, "file.pdf", "user-1", "test-token")
+
+    assert result == {"status": "superseded", "document_id": 7}
+    assert events == ["acquire", "release"]
+
+
+def _mock_callback_lock(monkeypatch, current_token):
+    class FakeLock:
+        acquired = False
+
+        def acquire(self):
+            self.acquired = True
+            return True
+
+        def release(self):
+            assert self.acquired
+            self.acquired = False
+
+    def fake_lock(name, **kwargs):
+        assert name == jobs.process_lock_key(7)
+        assert kwargs["timeout"] == 30
+        assert kwargs["blocking_timeout"] == 5
+        return FakeLock()
+
+    monkeypatch.setattr(jobs.redis_conn, "lock", fake_lock)
+    monkeypatch.setattr(
+        jobs.redis_conn,
+        "get",
+        lambda key: current_token
+        if key == jobs.document_job_token_key(7)
+        else None,
+    )
+
+
+def test_success_callback_is_sent_for_current_token(monkeypatch):
+    from types import SimpleNamespace
+
+    _mock_callback_lock(monkeypatch, b"test-token")
+    sent = []
+    monkeypatch.setattr(jobs, "_notify", lambda payload: sent.append(payload))
+
+    job = SimpleNamespace(
+        id="doc-7-test",
+        meta={"document_id": 7, "run_token": "test-token"},
+    )
+
+    jobs.on_success(job, None, {"status": "done"})
+
+    assert len(sent) == 1
+    assert sent[0]["job_id"] == "doc-7-test"
+    assert sent[0]["document_id"] == 7
+    assert sent[0]["status"] == "success"
+
+
+@pytest.mark.parametrize("current_token", [None, b"old-token"])
+def test_stale_success_callback_is_skipped(monkeypatch, current_token):
+    from types import SimpleNamespace
+
+    _mock_callback_lock(monkeypatch, current_token)
+    sent = []
+    monkeypatch.setattr(jobs, "_notify", lambda payload: sent.append(payload))
+
+    job = SimpleNamespace(
+        id="doc-7-old",
+        meta={"document_id": 7, "run_token": "job-token"},
+    )
+
+    jobs.on_success(job, None, {"status": "done"})
+
+    assert sent == []
+
+
+def test_superseded_success_callback_is_skipped(monkeypatch):
+    from types import SimpleNamespace
+
+    sent = []
+    monkeypatch.setattr(jobs, "_notify", lambda payload: sent.append(payload))
+
+    job = SimpleNamespace(
+        id="doc-7-old",
+        meta={"document_id": 7, "run_token": "old-token"},
+    )
+
+    jobs.on_success(job, None, {"status": "superseded"})
+
+    assert sent == []
+
+
+def test_failure_callback_is_sent_for_current_token(monkeypatch):
+    from types import SimpleNamespace
+
+    _mock_callback_lock(monkeypatch, b"test-token")
+    sent = []
+    monkeypatch.setattr(jobs, "_notify", lambda payload: sent.append(payload))
+
+    job = SimpleNamespace(
+        id="doc-7-test",
+        meta={"document_id": 7, "run_token": "test-token"},
+    )
+
+    jobs.on_failure(job, None, RuntimeError, RuntimeError("processing failed"), None)
+
+    assert len(sent) == 1
+    assert sent[0]["job_id"] == "doc-7-test"
+    assert sent[0]["document_id"] == 7
+    assert sent[0]["status"] == "failed"
+    assert sent[0]["error"] == "processing failed"

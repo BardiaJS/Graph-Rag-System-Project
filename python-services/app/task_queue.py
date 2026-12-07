@@ -44,3 +44,27 @@ def entity_cancel_key(document_id: int, job_id: str) -> str:
 def entity_job_key(document_id: int) -> str:
     """Holds the id of the most recent entity job for a document."""
     return f"graphrag:entities:job:{int(document_id)}"
+
+
+# Serializes ingestion and deletion side effects for one document.
+DOCUMENT_OPERATION_LOCK_TTL = JOB_TIMEOUT + 300
+
+
+def document_operation_lock_key(document_id: int) -> str:
+    """Redis lock shared by ingestion workers and document deletion."""
+    return f"graphrag:document:operation:{int(document_id)}"
+
+
+def process_lock_key(document_id: int) -> str:
+    """Redis lock for per-document enqueue deduplication."""
+    return f"graphrag:process:lock:{int(document_id)}"
+
+
+def document_job_key(document_id: int) -> str:
+    """Redis pointer to the current ingestion job for a document."""
+    return f"graphrag:document:job:{int(document_id)}"
+
+
+def document_job_token_key(document_id: int) -> str:
+    """Redis token identifying the currently authorized ingestion run."""
+    return f"graphrag:document:job-token:{int(document_id)}"

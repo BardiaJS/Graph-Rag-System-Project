@@ -23,6 +23,7 @@ import requests
 from rq import get_current_job
 
 from app.task_queue import (
+    DOCUMENT_OPERATION_LOCK_TTL,
     ENTITY_CANCEL_TTL,
     ENTITY_JOB_TIMEOUT,
     FAILURE_TTL,
@@ -30,6 +31,9 @@ from app.task_queue import (
     entities_queue,
     entity_cancel_key,
     entity_job_key,
+    document_operation_lock_key,
+    document_job_token_key,
+    process_lock_key,
     redis_conn,
 )
 
@@ -63,7 +67,7 @@ def _debug(fn, *args, **kwargs) -> None:
 
 # --------------------------------------------------------------------- job
 
-def process_document_job(
+def _process_document_job(
     document_id: int,
     file_path: str,
     user_id: str,
@@ -182,6 +186,48 @@ def process_document_job(
     return summary
 
 
+def process_document_job(
+    document_id: int,
+    file_path: str,
+    user_id: str,
+    run_token: str,
+    session_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Run ingestion only if this job still owns the current document generation."""
+    document_id = int(document_id)
+    lock = redis_conn.lock(
+        document_operation_lock_key(document_id),
+        timeout=DOCUMENT_OPERATION_LOCK_TTL,
+        blocking_timeout=5,
+    )
+
+    if not lock.acquire():
+        raise RuntimeError(
+            f"Could not acquire operation lock for document {document_id}"
+        )
+
+    try:
+        current_token = redis_conn.get(document_job_token_key(document_id))
+        if isinstance(current_token, bytes):
+            current_token = current_token.decode()
+
+        if not run_token or current_token != run_token:
+            logger.info(
+                "Skipping superseded ingestion job for document %s",
+                document_id,
+            )
+            return {"status": "superseded", "document_id": document_id}
+
+        return _process_document_job(
+            document_id=document_id,
+            file_path=file_path,
+            user_id=user_id,
+            session_id=session_id,
+        )
+    finally:
+        lock.release()
+
+
 # ---------------------------------------------------------------- entities
 
 def _cancel_entity_work(document_id: int) -> None:
@@ -285,8 +331,50 @@ def _callback_fields(result: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
+def _notify_if_current(job, payload: Dict[str, Any]) -> None:
+    """Send a callback only while this job still owns the document generation."""
+    document_id = job.meta.get("document_id")
+    run_token = job.meta.get("run_token")
+
+    if document_id is None or not run_token:
+        logger.warning("Skipping callback for job %s: missing document ID or run token", job.id)
+        return
+
+    try:
+        document_id = int(document_id)
+        lock = redis_conn.lock(
+            process_lock_key(document_id),
+            timeout=30,
+            blocking_timeout=5,
+        )
+
+        if not lock.acquire():
+            logger.warning("Skipping callback for job %s: could not acquire enqueue lock", job.id)
+            return
+
+        try:
+            current_token = redis_conn.get(document_job_token_key(document_id))
+            if isinstance(current_token, bytes):
+                current_token = current_token.decode()
+
+            if current_token != run_token:
+                logger.info("Skipping stale callback for job %s", job.id)
+                return
+
+            _notify(payload)
+        finally:
+            lock.release()
+
+    except Exception:
+        logger.exception("Could not validate or send callback for job %s", job.id)
+
+
 def on_success(job, connection, result, *args, **kwargs):
-    _notify({
+    if isinstance(result, dict) and result.get("status") == "superseded":
+        logger.info("Skipping success callback for superseded job %s", job.id)
+        return
+
+    _notify_if_current(job, {
         "job_id": job.id,
         "document_id": job.meta.get("document_id"),
         "status": "success",
@@ -295,7 +383,7 @@ def on_success(job, connection, result, *args, **kwargs):
 
 
 def on_failure(job, connection, exc_type, value, traceback):
-    _notify({
+    _notify_if_current(job, {
         "job_id": job.id,
         "document_id": job.meta.get("document_id"),
         "status": "failed",
