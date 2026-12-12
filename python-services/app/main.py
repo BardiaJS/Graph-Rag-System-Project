@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import uuid
 import os
 
@@ -22,6 +23,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from rq.exceptions import NoSuchJobError
 from rq.job import Job
+from redis.exceptions import LockError
 
 from app.jobs import enqueue_entities, on_failure, on_success, process_document_job
 from app.services.debug_service import print_search_results
@@ -66,7 +68,7 @@ INTERNAL_API_KEY = os.getenv("INTERNAL_API_KEY")  # unset = open (dev only)
 ENABLE_AGENT_ENDPOINT = os.getenv("ENABLE_AGENT_ENDPOINT", "0") == "1"
 DEBUG_PRINTS = os.getenv("DEBUG_PRINTS", "1") == "1"
 
-ACTIVE_STATUSES = {"queued", "started", "deferred", "scheduled"}
+ACTIVE_STATUSES = {"created", "queued", "started", "deferred", "scheduled", "rate_limited", "ready_to_enqueue"}
 
 
 def debug(fn, *args, **kwargs):
@@ -220,64 +222,80 @@ def process_document(request: ProcessRequest):
     job_id = None
 
     try:
-        with redis_conn.lock(
-            process_lock_key(doc_id),
-            timeout=30,
-            blocking_timeout=5,
+        with _document_lock_or_409(
+            redis_conn.lock(
+                process_lock_key(doc_id),
+                timeout=30,
+                blocking_timeout=5,
+            ),
+            doc_id,
         ):
-            pointer_key = document_job_key(doc_id)
-            token_key = document_job_token_key(doc_id)
-            raw_job_id = redis_conn.get(pointer_key)
-            job_id = (
-                raw_job_id.decode() if isinstance(raw_job_id, bytes)
-                else str(raw_job_id) if raw_job_id
-                else job_id_for(doc_id)
-            )
+            try:
+                with _document_lock_or_409(
+                    redis_conn.lock(
+                        document_operation_lock_key(doc_id),
+                        timeout=DOCUMENT_OPERATION_LOCK_TTL,
+                        blocking_timeout=5,
+                    ),
+                    doc_id,
+                ):
+                    pointer_key = document_job_key(doc_id)
+                    token_key = document_job_token_key(doc_id)
+                    raw_job_id = redis_conn.get(pointer_key)
+                    job_id = (
+                        raw_job_id.decode() if isinstance(raw_job_id, bytes)
+                        else str(raw_job_id) if raw_job_id
+                        else job_id_for(doc_id)
+                    )
 
-            existing = _fetch_job(job_id)
-            if existing is not None:
-                existing_status = _status_str(existing)
+                    existing = _fetch_job(job_id)
+                    if existing is not None:
+                        existing_status = _status_str(existing)
 
-                if existing_status in {"failed", "finished", "stopped", "canceled"}:
-                    existing.delete(remove_from_queue=True)
-                    redis_conn.delete(pointer_key, token_key)
-                else:
-                    return {
-                        "status": "queued",
-                        "job_id": job_id,
-                        "document_id": doc_id,
-                        "deduplicated": True,
-                    }
-            elif raw_job_id:
-                # The registry points to a job that no longer exists.
-                redis_conn.delete(pointer_key, token_key)
+                        if existing_status in {"failed", "finished", "stopped", "canceled"}:
+                            existing.delete(remove_from_queue=True)
+                            redis_conn.delete(pointer_key, token_key)
+                        else:
+                            return {
+                                "status": "queued",
+                                "job_id": job_id,
+                                "document_id": doc_id,
+                                "deduplicated": True,
+                            }
+                    elif raw_job_id:
+                        # The registry points to a job that no longer exists.
+                        redis_conn.delete(pointer_key, token_key)
 
-            run_token = uuid.uuid4().hex
-            job_id = f"doc-{doc_id}-{run_token}"
+                    run_token = uuid.uuid4().hex
+                    job_id = f"doc-{doc_id}-{run_token}"
 
-            # Register ownership before enqueue so a fast worker can validate it.
-            redis_conn.set(pointer_key, job_id)
-            redis_conn.set(token_key, run_token)
+                    # Register ownership before enqueue so a fast worker can validate it.
+                    redis_conn.set(pointer_key, job_id)
+                    redis_conn.set(token_key, run_token)
 
-            queue.enqueue(
-                process_document_job,
-                document_id=doc_id,
-                file_path=full_path,
-                user_id=str(request.user_id),
-                session_id=str(request.session_id),
-                run_token=run_token,
-                job_id=job_id,
-                job_timeout=JOB_TIMEOUT,
-                result_ttl=RESULT_TTL,
-                failure_ttl=FAILURE_TTL,
-                on_success=on_success,
-                on_failure=on_failure,
-                meta={
-                    "document_id": doc_id,
-                    "stage": "queued",
-                    "run_token": run_token,
-                },
-            )
+                    queue.enqueue(
+                        process_document_job,
+                        document_id=doc_id,
+                        file_path=full_path,
+                        user_id=str(request.user_id),
+                        session_id=str(request.session_id),
+                        run_token=run_token,
+                        job_id=job_id,
+                        job_timeout=JOB_TIMEOUT,
+                        result_ttl=RESULT_TTL,
+                        failure_ttl=FAILURE_TTL,
+                        on_success=on_success,
+                        on_failure=on_failure,
+                        meta={
+                            "document_id": doc_id,
+                            "stage": "queued",
+                            "run_token": run_token,
+                        },
+                    )
+            except LockError:
+                raise
+    except HTTPException:
+        raise
     except Exception as e:
         if run_token is not None:
             try:
@@ -499,21 +517,48 @@ def requeue_entities(document_id: int, user_id: Optional[str] = None):
     return {**queued}
 
 
+@contextmanager
+def _document_lock_or_409(lock, document_id: int):
+    try:
+        lock.__enter__()
+    except LockError as e:
+        logger.warning(
+            "Could not acquire document lock for %s: %s",
+            document_id,
+            e,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="Document is busy; try again shortly",
+        ) from e
+
+    try:
+        yield
+    finally:
+        lock.__exit__(None, None, None)
+
+
 @app.delete("/documents/{document_id}", dependencies=[Depends(require_api_key)])
 def document_delete(document_id: int, user_id: Optional[str] = None):
     """Remove a document while serializing against enqueue and ingestion."""
     _check_owner(document_id, user_id)
 
     # Lock ordering is important: enqueue lock first, operation lock second.
-    with redis_conn.lock(
-        process_lock_key(document_id),
-        timeout=30,
-        blocking_timeout=5,
-    ):
-        with redis_conn.lock(
-            document_operation_lock_key(document_id),
-            timeout=DOCUMENT_OPERATION_LOCK_TTL,
+    with _document_lock_or_409(
+        redis_conn.lock(
+            process_lock_key(document_id),
+            timeout=30,
             blocking_timeout=5,
+        ),
+        document_id,
+    ):
+        with _document_lock_or_409(
+            redis_conn.lock(
+                document_operation_lock_key(document_id),
+                timeout=DOCUMENT_OPERATION_LOCK_TTL,
+                blocking_timeout=5,
+            ),
+            document_id,
         ):
             # Re-fetch under both locks to avoid acting on stale job state.
             job = _fetch_job(current_document_job_id(document_id))
@@ -527,7 +572,7 @@ def document_delete(document_id: int, user_id: Optional[str] = None):
                         detail="Document is being processed; try again when the job finishes",
                     )
 
-                if status in {"queued", "deferred", "scheduled"}:
+                if status in ACTIVE_STATUSES - {"started"}:
                     try:
                         job.cancel()
                     except Exception as e:

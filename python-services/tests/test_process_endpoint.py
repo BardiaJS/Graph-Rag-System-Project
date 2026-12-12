@@ -236,13 +236,17 @@ def test_process_prevents_concurrent_duplicate_enqueues(monkeypatch, mock_docume
     import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    lock = threading.Lock()
+    locks = {
+        main.process_lock_key(7): threading.Lock(),
+        main.document_operation_lock_key(7): threading.Lock(),
+    }
+
     state = {"job": None}
     enqueued = []
 
     @contextmanager
-    def serialized_lock(*args, **kwargs):
-        with lock:
+    def serialized_lock(name, *args, **kwargs):
+        with locks[name]:
             yield
 
     monkeypatch.setattr(main.redis_conn, "lock", serialized_lock)
