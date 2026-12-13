@@ -23,16 +23,23 @@ class UserController extends Controller
     }
 
     // login
-    public function login(UserLoginRequest $userLoginRequest){
+    public function login(UserLoginRequest $userLoginRequest)
+    {
         $validated_data = $userLoginRequest->validated();
-        if(Auth::attempt($validated_data)){
+
+        if (Auth::attempt($validated_data)) {
             $user = Auth::user();
             $token = $user->createToken('auth_token')->plainTextToken;
+
             return response()->json([
-                'user' => $user ,
+                'user' => $user,
                 'token' => $token
             ]);
         }
+
+        return response()->json([
+            'message' => 'Invalid email or password.'
+        ], 401);
     }
     // update
     public function update(User $user , UserUpdateRequest $userUpdateRequest){
