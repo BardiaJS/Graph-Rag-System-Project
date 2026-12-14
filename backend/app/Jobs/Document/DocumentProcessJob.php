@@ -68,6 +68,10 @@ class DocumentProcessJob implements ShouldQueue
                     [(int) $document->id]
                 );
 
+                if (($response["status"] ?? null) !== "queued" || !is_string($response["job_id"] ?? null) || trim($response["job_id"]) === "") {
+                    throw new GraphRagException("Python returned an invalid processing job response.");
+                }
+
                 $document->update([
                     'processing_status' => 'processing',
                     'processing_error' => null,

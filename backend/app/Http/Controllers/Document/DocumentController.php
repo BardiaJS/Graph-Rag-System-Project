@@ -194,10 +194,8 @@ class DocumentController extends Controller
             // ایجاد رکورد در دیتابیس
             $documentData = $validatedData;
             $documentData['file_path'] = $path;
-            $documentData['original_name'] = $attachment->getClientOriginalName();
-            $documentData['file_size'] = $attachment->getSize();
+            $documentData['name'] = $attachment->getClientOriginalName();
             $documentData['page_count'] = $pageCount;
-            $documentData['mime_type'] = $attachment->getMimeType();
 
             $document = Document::create($documentData);
             $uploadedDocuments[] = $document;
