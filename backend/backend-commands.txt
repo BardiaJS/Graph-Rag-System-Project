@@ -1,0 +1,3 @@
+ cd ~/Desktop/graph-rag/backend && php artisan queue:work --timeout=900
+
+ cd ~/Desktop/graph-rag/backend && php artisan serve

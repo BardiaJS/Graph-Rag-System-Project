@@ -1,0 +1,3 @@
+cd ~/Desktop/graph-rag/python-services && ./venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8001
+
+cd ~/Desktop/graph-rag/python-services && ./venv/bin/python -m app.worker
