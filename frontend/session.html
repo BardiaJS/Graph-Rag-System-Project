@@ -1578,10 +1578,77 @@
         }
 
         function showSources(sources) {
-            const text = sources.map((s, i) =>
-                `${i + 1}. Document ${s.document_id ?? 'unknown'}${s.page ? `, page ${s.page}` : ''}`
-            ).join(' | ');
-            showToast('Sources', text || 'No source details available.', 'info');
+            if (!Array.isArray(sources) || !sources.length) {
+                showToast('Sources', 'No source details available.', 'info');
+                return;
+            }
+
+            document.getElementById('sourcesModal')?.remove();
+
+            const modal = document.createElement('div');
+            modal.id = 'sourcesModal';
+            modal.className = 'modal fade';
+            modal.tabIndex = -1;
+            modal.setAttribute('aria-hidden', 'true');
+
+            modal.innerHTML = `
+                <div class="modal-dialog modal-lg modal-dialog-scrollable">
+                    <div class="modal-content">
+                        <div class="modal-header">
+                            <h5 class="modal-title">📚 Retrieved Sources</h5>
+                            <button type="button" class="btn-close"
+                                data-bs-dismiss="modal" aria-label="Close"></button>
+                        </div>
+                        <div class="modal-body" id="sourcesModalBody"></div>
+                    </div>
+                </div>
+            `;
+
+            document.body.appendChild(modal);
+
+            const body = modal.querySelector('#sourcesModalBody');
+
+            sources.forEach((source, index) => {
+                const card = document.createElement('div');
+                card.className = 'card mb-3';
+
+                const header = document.createElement('div');
+                header.className = 'card-header d-flex justify-content-between';
+
+                const sourceId = document.createElement('strong');
+                sourceId.textContent = source.id || `Source ${index + 1}`;
+
+                const location = document.createElement('span');
+                location.className = 'text-muted small';
+                location.textContent =
+                    `Document ${source.document_id ?? 'unknown'}` +
+                    (source.page ? ` · Page ${source.page}` : '');
+
+                header.append(sourceId, location);
+
+                const content = document.createElement('div');
+                content.className = 'card-body';
+
+                if (Array.isArray(source.headings) && source.headings.length) {
+                    const heading = document.createElement('div');
+                    heading.className = 'fw-semibold mb-2';
+                    heading.textContent = source.headings.join(' / ');
+                    content.appendChild(heading);
+                }
+
+                const quote = document.createElement('p');
+                quote.className = 'mb-0';
+                quote.style.whiteSpace = 'pre-wrap';
+                quote.style.overflowWrap = 'anywhere';
+                quote.textContent = source.text || 'No source text available.';
+
+                content.appendChild(quote);
+                card.append(header, content);
+                body.appendChild(card);
+            });
+
+            modal.addEventListener('hidden.bs.modal', () => modal.remove(), { once: true });
+            bootstrap.Modal.getOrCreateInstance(modal).show();
         }
 
         // ============================================================
@@ -1589,24 +1656,52 @@
         // ============================================================
         async function loadHistory() {
             const container = document.getElementById('historyList');
+            const chat = document.getElementById('chatMessages');
+
             try {
-                const res = await fetch(`${API_URL}/session/${SESSION_ID}/history`, { headers: getHeaders() });
+                const res = await fetch(`${API_URL}/session/${SESSION_ID}/history`, {
+                    headers: getHeaders()
+                });
                 const data = await parseResponse(res);
                 const payload = payloadOf(data);
-                const questions = payload?.questions || payload?.history || (Array.isArray(payload) ? payload : []);
+                const questions = payload?.questions || payload?.history ||
+                    (Array.isArray(payload) ? payload : []);
+
+                chat.innerHTML = '';
 
                 if (!questions.length) {
                     container.innerHTML =
                         `<div class="text-center py-2" style="color: rgba(255,255,255,0.2);">No questions asked yet</div>`;
+                    addMessage('assistant',
+                        "👋 Hello! I'm the Graph-RAG smart assistant.\n\n📄 Upload PDF files to this session and ask me anything about them.");
                     return;
                 }
 
                 container.innerHTML = questions.map(q => `
-                            <div class="history-item">
-                                <span class="h-question">${escapeHtml(q.content || '')}</span>
-                                <span class="h-time">${formatDate(q.created_at)}</span>
-                            </div>
-                        `).join('');
+                    <div class="history-item">
+                        <span class="h-question">${escapeHtml(q.question || '')}</span>
+                        <span class="h-time">${formatDate(q.created_at)}</span>
+                    </div>
+                `).join('');
+
+                questions.forEach(q => {
+                    addMessage('user', q.question || '');
+
+                    if (q.answer?.content) {
+                        const message = addMessage('assistant', q.answer.content);
+                        const sources = q.answer.sources;
+
+                        if (Array.isArray(sources) && sources.length) {
+                            const button = document.createElement('button');
+                            button.className = 'btn btn-sm btn-outline-light mt-2';
+                            button.textContent = `📚 ${sources.length} sources`;
+                            button.addEventListener('click', () => showSources(sources));
+                            message.querySelector('.bubble')?.appendChild(button);
+                        }
+                    } else if (q.status === 'failed') {
+                        addMessage('assistant', '❌ This question could not be answered.');
+                    }
+                });
 
             } catch (e) {
                 container.innerHTML = `<div class="text-danger small">Error: ${e.message}</div>`;
@@ -1631,11 +1726,6 @@
             loadDocuments();
             loadHistory();
 
-            setTimeout(() => {
-                addMessage('assistant',
-                    '👋 Hello! I\'m the Graph-RAG smart assistant.\n\n📄 Upload PDF files to this session and ask me anything about them.'
-                    );
-            }, 500);
         });
     </script>
 </body>
